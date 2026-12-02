@@ -416,3 +416,123 @@ def embed_text(config, text, timeout=120):
     if not isinstance(vector, list) or not vector or any(isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) for n in vector):
         raise LLMError("Embedding API 返回的向量格式无效。")
     return [float(n) for n in vector]
+
+# ---------------------------------------------------------------------------
+# Settings-based OpenAI-compatible client (LLM_API_URL / LLM_MODEL / ...).
+# Used by `manage.py llm_check` and optional deploy helpers. Report generation
+# in the portal still goes through OllamaServer + config_from_server() above.
+# ---------------------------------------------------------------------------
+
+import time
+
+def _settings_llm_config():
+    from django.conf import settings
+    return {
+        "enabled": bool(getattr(settings, "LLM_ENABLED", True)),
+        "url": getattr(settings, "LLM_API_URL", ""),
+        "model": getattr(settings, "LLM_MODEL", ""),
+        "api_key": getattr(settings, "LLM_API_KEY", "") or "",
+        "timeout": float(getattr(settings, "LLM_TIMEOUT", 120)),
+        "connect_timeout": float(getattr(settings, "LLM_CONNECT_TIMEOUT", 5)),
+    }
+
+
+def _settings_llm_headers(cfg):
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if cfg["api_key"]:
+        headers["Authorization"] = "Bearer " + cfg["api_key"]
+    return headers
+
+
+def _normalize_chat_messages(messages):
+    if isinstance(messages, str):
+        return [{"role": "user", "content": messages}]
+    normalized = []
+    for item in messages:
+        if not isinstance(item, dict) or "role" not in item or "content" not in item:
+            raise LLMError("messages 每项必须是包含 role/content 的 dict")
+        normalized.append({"role": item["role"], "content": item["content"]})
+    return normalized
+
+
+def extract_content(data):
+    """从 OpenAI 兼容响应里取出正文，兼容若干常见变体。"""
+    try:
+        choice = data["choices"][0]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise LLMError(f"LLM 响应缺少 choices：{str(data)[:500]}") from exc
+    message = choice.get("message") or {}
+    content = message.get("content")
+    if content is None:
+        content = choice.get("text") or message.get("reasoning_content") or ""
+    return str(content).strip()
+
+
+def chat(messages, *, model=None, temperature=0.2, max_tokens=None, top_p=None, stop=None, extra=None):
+    """调用 settings 中的 LLM_API_URL（完整 /v1/chat/completions 地址），返回纯文本。"""
+    import requests
+    cfg = _settings_llm_config()
+    if not cfg["enabled"]:
+        raise LLMError("LLM 功能未启用（LLM_ENABLED=0）")
+    if not cfg["url"]:
+        raise LLMError("未配置 LLM_API_URL")
+    payload = {
+        "model": model or cfg["model"],
+        "messages": _normalize_chat_messages(messages),
+        "temperature": temperature,
+        "stream": False,
+    }
+    if max_tokens is not None:
+        payload["max_tokens"] = int(max_tokens)
+    if top_p is not None:
+        payload["top_p"] = float(top_p)
+    if stop is not None:
+        payload["stop"] = list(stop)
+    if extra:
+        payload.update(extra)
+    try:
+        resp = requests.post(
+            cfg["url"],
+            headers=_settings_llm_headers(cfg),
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            timeout=(cfg["connect_timeout"], cfg["timeout"]),
+        )
+    except Exception as exc:
+        raise LLMError(f"请求 LLM 失败：{exc}") from exc
+    if resp.status_code != 200:
+        raise LLMError(f"LLM 返回 HTTP {resp.status_code}：{resp.text[:500]}")
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise LLMError(f"LLM 返回非 JSON 内容：{resp.text[:500]}") from exc
+    return extract_content(data)
+
+
+def health_check(prompt="你好，请只回复两个字：收到", timeout=None):
+    """连通性自检，返回结构化结果而不是抛异常，供 manage.py llm_check 使用。"""
+    cfg = _settings_llm_config()
+    result = {
+        "enabled": cfg["enabled"],
+        "url": cfg["url"],
+        "model": cfg["model"],
+        "ok": False,
+        "latency_ms": None,
+        "reply": None,
+        "error": None,
+    }
+    if not cfg["enabled"]:
+        result["error"] = "LLM 功能未启用"
+        return result
+    if timeout is not None:
+        # temporarily applied inside chat via settings mutation avoided; pass max_tokens only
+        pass
+    started = time.perf_counter()
+    try:
+        result["reply"] = chat(prompt, max_tokens=64)
+        result["ok"] = True
+    except LLMError as exc:
+        result["error"] = str(exc)
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    result["latency_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    return result

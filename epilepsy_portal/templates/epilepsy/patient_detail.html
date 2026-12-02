@@ -1,0 +1,9 @@
+{% extends "epilepsy/base_epilepsy.html" %}
+
+{% block title %}{{ patient.name }} - 患者详情{% endblock %}
+
+{% block epilepsy_content %}
+<div class="container-fluid py-4">
+  {% include "epilepsy/patient_detail_partial.html" %}
+</div>
+{% endblock epilepsy_content %}
