@@ -4,6 +4,7 @@
 
 {% block extra_css %}
   <link rel="stylesheet" href="{% static 'assets/css/image_preview_lightbox.css' %}">
+  <link rel="stylesheet" href="{% static 'assets/css/report-preview.css' %}">
 {% endblock %}
 
 {% block epilepsy_content %}
@@ -233,9 +234,11 @@
       <button type="button" class="btn btn-sm btn-primary me-2" id="btn-batch-download-info">
           批量下载信息
       </button>
+      {% if user.profile.role == 'ADMIN' or user.profile.role == 'STAFF' %}
       <button type="button" class="btn btn-sm btn-danger me-2" id="btn-batch-delete">
           批量删除
       </button>
+      {% endif %}
       <button type="button" class="btn btn-sm btn-secondary me-2" id="btn-batch-clear">
           取消选择
       </button>
@@ -349,10 +352,16 @@
     <td>{{ p.admission_date }}</td>
     <td>
       {% if user.is_authenticated %}
+        <a href="{% url 'eeg:workspace' p.id %}" class="btn btn-sm btn-outline-dark"
+           onclick="event.stopPropagation();">EEG/sEEG</a>
         {% if user.profile.role == 'ADMIN' or user.profile.role == 'STAFF' %}
           <button class="btn btn-sm btn-outline-primary"
                   onclick="event.stopPropagation(); openEditPanel({{ p.id }});">
             修改
+          </button>
+          <button class="btn btn-sm btn-outline-success"
+                  onclick="event.stopPropagation(); openReportPanel({{ p.id }}, '{{ p.name|escapejs }}');">
+            🧠 生成报告
           </button>
           <form method="post"
                 action="{% url 'epilepsy:patient_delete' p.id %}"
@@ -568,6 +577,82 @@
   </div>
   <div class="drawer-body" id="editPatientBody">
     <div class="text-center text-muted">请选择要查看的患者</div>
+  </div>
+</div>
+
+<div class="modal fade" id="reportModal" tabindex="-1" role="dialog" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-scrollable" role="document">
+    <div class="modal-content">
+      <div class="modal-header align-items-center">
+        <h5 class="modal-title" id="reportModalTitle">生成报告</h5>
+        <div class="ml-auto mr-3 d-flex align-items-center gap-2">
+          <span id="reportModeBadge" class="badge badge-success mr-2" style="font-size:0.85em;"></span>
+          <button type="button" id="reportStopBtn" class="btn btn-sm btn-outline-danger mr-2" style="display:none;">停止</button>
+          <button type="button" id="reportRegenerateBtn" class="btn btn-sm btn-outline-primary" style="display:none;">重新生成</button>
+        </div>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close">
+          <span aria-hidden="true">&times;</span>
+        </button>
+      </div>
+      <div class="modal-body">
+        <!-- 模式选择（生成前显示） -->
+        <div id="reportModeSelector" class="text-center py-4">
+          <h6 class="text-muted mb-3">选择生成模式</h6>
+          <div class="btn-group btn-group-toggle mb-3" data-toggle="buttons">
+            <label class="btn btn-outline-primary active" id="modeLabelAgent">
+              <input type="radio" name="reportMode" value="agent" checked> 🧠 Agent 模式
+            </label>
+            <label class="btn btn-outline-primary" id="modeLabelRag">
+              <input type="radio" name="reportMode" value="rag"> 📚 RAG 增强
+            </label>
+            <label class="btn btn-outline-primary" id="modeLabelDirect">
+              <input type="radio" name="reportMode" value="direct"> ⚡ 直接生成
+            </label>
+          </div>
+          <br>
+          <button type="button" id="reportStartBtn" class="btn btn-success btn-lg">
+            ▶ 开始生成
+          </button>
+        </div>
+
+        <!-- 生成面板（生成时显示） -->
+        <div id="reportPanels" style="display:none;">
+        <div class="report-columns">
+          <div class="report-column">
+            <div class="report-column-header"><h6>思考与进度</h6></div>
+            <div id="reportThinking" class="report-pane report-pane-text"><span id="reportThinkingText"></span><span id="reportThinkingCursor" class="typing-cursor typing-cursor-block" style="display:none;"></span></div>
+          </div>
+          <div class="report-column">
+            <div class="report-column-header"><h6>评估报告</h6><small id="reportOutputStatus">报告正文</small></div>
+            <div id="reportOutput" class="report-pane report-pane-markdown" tabindex="0" aria-label="评估报告正文"></div>
+          </div>
+        </div>
+        </div>
+        <div id="reportExportActions" class="mt-3" style="display:none;">
+          <button type="button" id="reportExportWordBtn" class="btn btn-outline-primary mr-2">导出Word</button>
+          <button type="button" id="reportExportPdfBtn" class="btn btn-outline-secondary">导出PDF</button>
+        </div>
+        <div id="reportEditActions" class="mt-3" style="display:none;">
+          <button type="button" id="reportEditBtn" class="btn btn-outline-warning mr-2">✏ 修改报告</button>
+        </div>
+        <div id="reportEditor" class="mt-3" style="display:none;">
+          <h6>编辑报告（Markdown）</h6>
+          <textarea id="reportEditorTextarea" class="form-control" rows="15"
+                    style="font-family: SFMono-Regular,Menlo,Monaco,Consolas,monospace; font-size: 13px;"></textarea>
+          <div class="mt-2">
+            <button type="button" id="reportSaveEditBtn" class="btn btn-primary mr-2">💾 保存修改</button>
+            <button type="button" id="reportCancelEditBtn" class="btn btn-outline-secondary">取消</button>
+          </div>
+          <div id="reportEditStatus" class="mt-2 small"></div>
+        </div>
+        <div class="mt-3">
+          <button type="button" id="reportDebugToggleBtn" class="btn btn-sm btn-outline-secondary">显示原始 JSON</button>
+          <div id="reportDebugPanel" class="report-debug-panel mt-2" style="display:none;">
+            <pre id="reportDebugText" class="mb-0"></pre>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -1166,7 +1251,7 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 
     // 批量删除（确认提示）
-    btnBatchDelete.addEventListener('click', function () {
+    if (btnBatchDelete) btnBatchDelete.addEventListener('click', function () {
         const ids = getSelectedPatientIds();
         if (ids.length === 0) {
             alert('请先选择至少一位患者。');
@@ -1334,6 +1419,436 @@ document.addEventListener('DOMContentLoaded', function () {
     <img id="imgPreviewOverlayImg" src="" alt="">
   </div>
 </div>
+
+<script src="{% static 'js/vendor/marked-18.1.1.umd.js' %}"></script>
+<script src="{% static 'js/vendor/dompurify-3.4.17.min.js' %}"></script>
+<script src="{% static 'js/report-markdown-preview.js' %}"></script>
+<script>
+const reportState = {
+  patientId: null,
+  patientName: '',
+  mode: 'agent',  // 'direct' | 'rag' | 'agent'
+  controller: null,
+  generating: false,
+  stopped: false,
+  finished: false,
+  rawMarkdown: '',
+  rawEvents: [],
+  generationId: 0,
+  editMode: false,
+  originalMarkdown: '',
+};
+
+function getCsrfToken() {
+  const el = document.querySelector('input[name=csrfmiddlewaretoken]');
+  return el ? el.value : '';
+}
+
+function scrollReportPaneToBottom(el) {
+  return;
+}
+
+function appendReportDebugLine(text) {
+  const panel = document.getElementById('reportDebugPanel');
+  const textEl = document.getElementById('reportDebugText');
+  if (!textEl) return;
+  reportState.rawEvents.push(text);
+  textEl.textContent = reportState.rawEvents.join('\n');
+  scrollReportPaneToBottom(panel);
+}
+
+function resetReportDebugPanel() {
+  reportState.rawEvents = [];
+  const textEl = document.getElementById('reportDebugText');
+  if (textEl) textEl.textContent = '';
+}
+
+function setStreamingPaneText(containerId, textId, cursorId, text) {
+  const container = document.getElementById(containerId);
+  const textEl = document.getElementById(textId);
+  const cursorEl = document.getElementById(cursorId);
+  if (textEl) textEl.textContent = text || '';
+  if (cursorEl) cursorEl.style.display = reportState.generating ? '' : 'none';
+  scrollReportPaneToBottom(container);
+}
+
+function setReportButtons() {
+  const stopBtn = document.getElementById('reportStopBtn');
+  const regenerateBtn = document.getElementById('reportRegenerateBtn');
+  const exportWrap = document.getElementById('reportExportActions');
+  const editWrap = document.getElementById('reportEditActions');
+  const modeBadge = document.getElementById('reportModeBadge');
+  const thinkingCursor = document.getElementById('reportThinkingCursor');
+  const outputStatus = document.getElementById('reportOutputStatus');
+
+  stopBtn.style.display = reportState.generating ? '' : 'none';
+  regenerateBtn.style.display = reportState.generating ? 'none' : '';
+  exportWrap.style.display = reportState.finished && !reportState.stopped && !reportState.editMode ? '' : 'none';
+  editWrap.style.display = reportState.finished && !reportState.stopped && !reportState.editMode ? '' : 'none';
+  thinkingCursor.style.display = reportState.generating ? '' : 'none';
+  outputStatus.textContent = reportState.generating ? '正在生成…' : (reportState.finished ? '已完成' : (reportState.stopped ? '已停止' : '报告正文'));
+
+  // 模式徽章：生成中或完成后显示
+  if (modeBadge) modeBadge.style.display = (reportState.generating || reportState.finished) ? '' : 'none';
+}
+
+let reportPreview = null;
+function getReportPreview() {
+  if (!reportPreview) reportPreview = new window.ReportMarkdownPreview(document.getElementById('reportOutput'));
+  return reportPreview;
+}
+
+async function renderReportMarkdown(markdownText) {
+  getReportPreview().setMarkdown(markdownText);
+}
+
+function resetReportOutput() {
+  reportState.rawMarkdown = '';
+  reportState.originalMarkdown = '';
+  reportState.finished = false;
+  reportState.editMode = false;
+  document.getElementById('reportOutput').style.display = '';
+  document.getElementById('reportEditor').style.display = 'none';
+  const saveButton = document.getElementById('reportSaveEditBtn');
+  saveButton.disabled = false;
+  saveButton.textContent = '💾 保存修改';
+  getReportPreview().reset();
+}
+
+function queueIncrementalReportMarkdown(text) {
+  reportState.rawMarkdown += text || '';
+  getReportPreview().append(text || '');
+}
+
+function stopReportGeneration() {
+  if (!reportState.generating) return;
+  reportState.generating = false;
+  reportState.finished = false;
+  reportState.stopped = true;
+  if (reportState.controller) reportState.controller.abort();
+  getReportPreview().halt('已停止生成。');
+  setReportButtons();
+}
+
+async function exportGeneratedReport(fmt) {
+  if (!reportState.rawMarkdown || !(reportState.finished && !reportState.stopped)) return;
+  const response = await fetch(`/epilepsy/reports/export/${fmt}/`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CSRFToken': getCsrfToken(),
+      'X-Requested-With': 'XMLHttpRequest',
+    },
+    body: JSON.stringify({
+      markdown: reportState.rawMarkdown,
+      patient_name: reportState.patientName || '患者报告',
+    }),
+  });
+  if (!response.ok) {
+    const text = await response.text();
+    throw new Error(text || `导出${fmt.toUpperCase()}失败`);
+  }
+  const blob = await response.blob();
+  const disposition = response.headers.get('Content-Disposition') || '';
+  const match = disposition.match(/filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/i);
+  const filename = match ? decodeURIComponent(match[1] || match[2]) : `report.${fmt}`;
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.URL.revokeObjectURL(url);
+}
+
+async function runReportGeneration(patientId, patientName) {
+  if (reportState.controller) reportState.controller.abort();
+  const generationId = ++reportState.generationId;
+  const controller = new AbortController();
+  reportState.patientId = patientId;
+  reportState.patientName = patientName;
+  reportState.controller = controller;
+  reportState.generating = true;
+  reportState.stopped = false;
+  reportState.finished = false;
+  resetReportOutput();
+  resetReportDebugPanel();
+  document.getElementById('reportModalTitle').textContent = `生成报告 - ${patientName}`;
+  document.getElementById('reportThinkingText').textContent = '';
+  setStreamingPaneText('reportThinking', 'reportThinkingText', 'reportThinkingCursor', '正在连接 Ollama…');
+  setReportButtons();
+
+  const endpoints = {
+    direct: `/epilepsy/patients/${patientId}/generate-report/`,
+    rag: `/epilepsy/patients/${patientId}/generate-report-rag/`,
+    agent: `/epilepsy/patients/${patientId}/generate-report-agent/`,
+  };
+  let receivedDone = false;
+  try {
+    const response = await fetch(endpoints[reportState.mode] || endpoints.agent, { signal: controller.signal });
+    if (generationId !== reportState.generationId) return;
+    if (!response.ok || !response.body) throw new Error('无法启动报告生成，请稍后重试。');
+    setStreamingPaneText('reportThinking', 'reportThinkingText', 'reportThinkingCursor', '');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (generationId !== reportState.generationId || controller.signal.aborted) return;
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop();
+      for (const chunk of parts) {
+        const dataLines = chunk.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart());
+        if (!dataLines.length) continue;
+        const payload = JSON.parse(dataLines.join('\n'));
+        if (payload.type === 'raw') {
+          appendReportDebugLine(JSON.stringify(payload.data, null, 2));
+        } else if (payload.type === 'progress') {
+          const detail = payload.detail ? `\n${payload.detail}` : '';
+          const text = document.getElementById('reportThinkingText').textContent;
+          setStreamingPaneText('reportThinking', 'reportThinkingText', 'reportThinkingCursor', text + `步骤 ${payload.step}/${payload.total}：${payload.text}${detail}\n\n`);
+        } else if (payload.type === 'retrieval') {
+          const message = `检索到 ${payload.total || 0} 条参考（相似病例 ${payload.cases_count || 0} 条，文献 ${payload.literature_count || 0} 条）\n\n`;
+          setStreamingPaneText('reportThinking', 'reportThinkingText', 'reportThinkingCursor', message);
+        } else if (payload.type === 'thinking') {
+          const text = document.getElementById('reportThinkingText').textContent + (payload.text || '');
+          setStreamingPaneText('reportThinking', 'reportThinkingText', 'reportThinkingCursor', text);
+        } else if (payload.type === 'reset_output') {
+          resetReportOutput();
+          receivedDone = false;
+        } else if (payload.type === 'output') {
+          queueIncrementalReportMarkdown(payload.text);
+        } else if (payload.type === 'error') {
+          throw new Error(payload.text || '报告生成失败，请重试。');
+        } else if (payload.type === 'done') {
+          receivedDone = true;
+        }
+      }
+    }
+    if (!receivedDone) throw new Error('输出提前结束，报告未完成，请重新生成。');
+    const completed = await getReportPreview().finish();
+    if (generationId !== reportState.generationId || !completed || controller.signal.aborted) return;
+    reportState.generating = false;
+    reportState.finished = true;
+    if (!document.getElementById('reportThinkingText').textContent.trim()) {
+      setStreamingPaneText('reportThinking', 'reportThinkingText', 'reportThinkingCursor', '当前模型未返回思考内容。');
+    }
+    setReportButtons();
+  } catch (error) {
+    if (generationId !== reportState.generationId) return;
+    reportState.generating = false;
+    reportState.finished = false;
+    if (error.name === 'AbortError' || controller.signal.aborted) {
+      reportState.stopped = true;
+      getReportPreview().halt('已停止生成。');
+    } else {
+      getReportPreview().halt(`生成失败：${error.message || error}`, 'error');
+      controller.abort();
+    }
+    setReportButtons();
+  } finally {
+    if (generationId === reportState.generationId) reportState.controller = null;
+  }
+}
+
+async function openReportPanel(patientId, patientName) {
+  reportState.generationId++;
+  reportState.editMode = false;
+  document.getElementById('reportOutput').style.display = '';
+  reportState.patientId = patientId;
+  reportState.patientName = patientName;
+
+  // 显示模式选择器，隐藏生成面板
+  document.getElementById('reportModeSelector').style.display = '';
+  document.getElementById('reportPanels').style.display = 'none';
+  document.getElementById('reportExportActions').style.display = 'none';
+  document.getElementById('reportEditActions').style.display = 'none';
+  document.getElementById('reportEditor').style.display = 'none';
+  document.getElementById('reportModeBadge').textContent = '';
+  document.getElementById('reportStopBtn').style.display = 'none';
+  document.getElementById('reportRegenerateBtn').style.display = 'none';
+
+  // 重置模式为默认（Agent）
+  document.getElementById('modeLabelAgent').classList.add('active');
+  document.getElementById('modeLabelRag').classList.remove('active');
+  document.getElementById('modeLabelDirect').classList.remove('active');
+
+  $('#reportModal').modal('show');
+}
+
+function getSelectedMode() {
+  const checked = document.querySelector('input[name="reportMode"]:checked');
+  return checked ? checked.value : 'agent';
+}
+
+document.addEventListener('DOMContentLoaded', function () {
+  const stopBtn = document.getElementById('reportStopBtn');
+  const regenerateBtn = document.getElementById('reportRegenerateBtn');
+  const exportWordBtn = document.getElementById('reportExportWordBtn');
+  const exportPdfBtn = document.getElementById('reportExportPdfBtn');
+  const reportDebugToggleBtn = document.getElementById('reportDebugToggleBtn');
+  const reportDebugPanel = document.getElementById('reportDebugPanel');
+
+  const reportStartBtn = document.getElementById('reportStartBtn');
+  reportStartBtn.addEventListener('click', function () {
+    reportState.mode = getSelectedMode();
+
+    // 更新模式徽章
+    const modeLabels = { 'agent': '🧠 Agent 模式', 'rag': '📚 RAG 增强', 'direct': '⚡ 直接生成' };
+    const modeBadge = document.getElementById('reportModeBadge');
+    if (modeBadge) modeBadge.textContent = modeLabels[reportState.mode] || '';
+
+    // 隐藏选择器，显示生成面板
+    document.getElementById('reportModeSelector').style.display = 'none';
+    document.getElementById('reportPanels').style.display = '';
+
+    runReportGeneration(reportState.patientId, reportState.patientName);
+  });
+
+  stopBtn.addEventListener('click', function () {
+    stopReportGeneration();
+  });
+
+  regenerateBtn.addEventListener('click', function () {
+    if (!reportState.patientId || reportState.generating) return;
+    // 回到模式选择
+    document.getElementById('reportModeSelector').style.display = '';
+    document.getElementById('reportPanels').style.display = 'none';
+    document.getElementById('reportExportActions').style.display = 'none';
+    document.getElementById('reportEditActions').style.display = 'none';
+    document.getElementById('reportEditor').style.display = 'none';
+    document.getElementById('reportModeBadge').style.display = 'none';
+    reportState.generationId++;
+    resetReportOutput();
+    setReportButtons();
+  });
+
+  exportWordBtn.addEventListener('click', async function () {
+    try {
+      await exportGeneratedReport('word');
+    } catch (err) {
+      window.alert(`导出 Word 失败：${err}`);
+    }
+  });
+
+  exportPdfBtn.addEventListener('click', async function () {
+    try {
+      await exportGeneratedReport('pdf');
+    } catch (err) {
+      window.alert(`导出 PDF 失败：${err}`);
+    }
+  });
+
+  reportDebugToggleBtn.addEventListener('click', function () {
+    const isHidden = reportDebugPanel.style.display === 'none';
+    reportDebugPanel.style.display = isHidden ? 'block' : 'none';
+    reportDebugToggleBtn.textContent = isHidden ? '隐藏原始 JSON' : '显示原始 JSON';
+  });
+
+  $('#reportModal').on('hidden.bs.modal', function () {
+    if (reportState.controller && reportState.generating) {
+      reportState.controller.abort();
+    }
+    reportState.generationId++;
+    getReportPreview().reset();
+    // 重置为初始状态
+    reportState.finished = false;
+    reportState.generating = false;
+    reportState.editMode = false;
+    reportState.rawMarkdown = '';
+    document.getElementById('reportModeSelector').style.display = '';
+    document.getElementById('reportPanels').style.display = 'none';
+    document.getElementById('reportExportActions').style.display = 'none';
+    document.getElementById('reportEditActions').style.display = 'none';
+    document.getElementById('reportEditor').style.display = 'none';
+  });
+
+  setReportButtons();
+
+  // === Report Edit Mode ===
+  const reportEditBtn = document.getElementById('reportEditBtn');
+  const reportSaveEditBtn = document.getElementById('reportSaveEditBtn');
+  const reportCancelEditBtn = document.getElementById('reportCancelEditBtn');
+  const reportEditor = document.getElementById('reportEditor');
+  const reportEditorTextarea = document.getElementById('reportEditorTextarea');
+  const reportOutput = document.getElementById('reportOutput');
+  const reportEditStatus = document.getElementById('reportEditStatus');
+
+  function enterEditMode() {
+    if (!reportState.finished || reportState.editMode) return;
+    reportState.editMode = true;
+    reportState.originalMarkdown = reportState.rawMarkdown;
+    reportEditorTextarea.value = reportState.rawMarkdown;
+    reportOutput.style.display = 'none';
+    reportEditor.style.display = '';
+    document.getElementById('reportEditStatus').textContent = '';
+    setReportButtons();
+  }
+
+  function exitEditMode() {
+    reportState.editMode = false;
+    reportOutput.style.display = '';
+    reportEditor.style.display = 'none';
+    document.getElementById('reportEditStatus').textContent = '';
+    setReportButtons();
+  }
+
+  async function saveEdit() {
+    const edited = reportEditorTextarea.value.trim();
+    const editGenerationId = reportState.generationId;
+    const editPatientId = reportState.patientId;
+    if (!edited) {
+      reportEditStatus.innerHTML = '<span class="text-danger">报告内容不能为空。</span>';
+      return;
+    }
+    reportSaveEditBtn.disabled = true;
+    reportSaveEditBtn.textContent = '保存中...';
+    reportEditStatus.innerHTML = '<span class="text-muted">正在保存修改...</span>';
+
+    try {
+      const resp = await fetch('/knowledge/edit/save/', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRFToken': getCsrfToken(),
+        },
+        body: JSON.stringify({
+          patient_id: editPatientId,
+          original_markdown: reportState.originalMarkdown,
+          edited_markdown: edited,
+        }),
+      });
+      const data = await resp.json();
+      if (editGenerationId !== reportState.generationId || editPatientId !== reportState.patientId || !reportState.editMode) return;
+      if (data.status === 'ok') {
+        reportEditStatus.textContent = '✅ ' + (data.message || '修改已保存');
+        // Update the rendered output with edited version
+        reportState.rawMarkdown = edited;
+        await renderReportMarkdown(edited);
+        exitEditMode();
+      } else {
+        reportEditStatus.textContent = '❌ ' + (data.message || '保存失败');
+      }
+    } catch (err) {
+      if (editGenerationId !== reportState.generationId || editPatientId !== reportState.patientId) return;
+      reportEditStatus.innerHTML = '<span class="text-danger">❌ 网络错误，请重试。</span>';
+    } finally {
+      if (editGenerationId === reportState.generationId && editPatientId === reportState.patientId) {
+        reportSaveEditBtn.disabled = false;
+        reportSaveEditBtn.textContent = '💾 保存修改';
+      }
+    }
+  }
+
+  reportEditBtn.addEventListener('click', enterEditMode);
+  reportSaveEditBtn.addEventListener('click', saveEdit);
+  reportCancelEditBtn.addEventListener('click', exitEditMode);
+});
+</script>
 
 {% endblock %}
 

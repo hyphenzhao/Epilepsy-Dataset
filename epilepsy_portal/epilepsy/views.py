@@ -2,13 +2,26 @@
 
 import os, csv, datetime, io, zipfile, re
 import mimetypes
+import urllib.request
+import urllib.error
+import json
+from docx import Document
+from docx.shared import Pt
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from lxml import html as lxml_html
+from xml.sax.saxutils import escape
 from django.utils.encoding import smart_str
 from django.conf import settings
 from django.views.decorators.http import require_POST
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth import get_user_model, logout
 from django.shortcuts import render, get_object_or_404, redirect
-from django.http import HttpResponse, JsonResponse, HttpResponseForbidden, FileResponse, Http404
+from django.http import HttpResponse, JsonResponse, HttpResponseForbidden, FileResponse, Http404, StreamingHttpResponse
 from django.views.generic import ListView, CreateView, UpdateView, DetailView, TemplateView
 from django.urls import reverse_lazy
 from django.db import models
@@ -19,7 +32,7 @@ from django.contrib import messages
 from django.core.exceptions import FieldDoesNotExist, FieldError
 from django.utils import timezone
 import markdown
-from .mixins import RoleRequiredMixin
+from .mixins import RoleRequiredMixin, role_required
 from .models import *
 from .forms import *
 
@@ -30,12 +43,291 @@ from .views_helper import (
     handle_patient_file_uploads,
     build_patient_file_path,
     generate_patient_info_file,
+    build_patient_export_json,
 )
 from .json import PATIENT_GROUP_FIELDS, FIELDS_FOR_EXPORT
 import logging
 from pprint import pformat
 
 form_debug_logger = logging.getLogger("epilepsy.formdebug")
+
+def build_patient_report_text(patient):
+    export_payload = build_patient_export_json(patient)
+    return json.dumps(
+        {
+            "task": "请基于以下导出数据生成患者报告。不要编造未提供的信息；如果某项为空或缺失，请明确说明信息未提供。",
+            "source": "patient_export_pipeline",
+            "patient": export_payload,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+def _build_patient_report_messages(patient, server):
+    system_prompt = (getattr(server, "prompt", "") or "").strip()
+    user_prompt = build_patient_report_text(patient)
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": user_prompt})
+    return messages
+
+
+# ============================================================
+#  RAG 增强报告生成
+# ============================================================
+
+def _build_rag_system_prompt(server):
+    """构建 RAG 模式下的 system prompt"""
+    from knowledge.rag_prompts import RAG_SYSTEM_PROMPT
+    custom_prompt = (getattr(server, "prompt", "") or "").strip()
+    if custom_prompt:
+        return RAG_SYSTEM_PROMPT + "\n\n## 额外要求\n" + custom_prompt
+    return RAG_SYSTEM_PROMPT
+
+
+def _build_rag_patient_report_messages(patient, server):
+    """构建带知识库检索上下文的 RAG 消息列表"""
+    export_json = build_patient_export_json(patient)
+    user_content = json.dumps(export_json, ensure_ascii=False, indent=2)
+
+    # 检索知识库
+    retrieval_result = {"cases": [], "literature": [], "total_found": 0}
+    context_text = ""
+    try:
+        from knowledge.retriever import retrieve_context, format_context_for_prompt
+        retrieval_result = retrieve_context(export_json)
+        context_text = format_context_for_prompt(retrieval_result)
+    except Exception as exc:
+        log.warning("RAG 检索失败，降级为普通生成: %s", exc)
+
+    # 组装 messages
+    system_prompt = _build_rag_system_prompt(server)
+    messages = [{"role": "system", "content": system_prompt}]
+
+    if context_text:
+        messages.append({
+            "role": "user",
+            "content": f"【参考以下相似病例和文献作为写作参考。请参考其风格、结构和术语，但不要直接复制内容】\n\n{context_text}",
+        })
+
+    messages.append({
+        "role": "user",
+        "content": f"请基于以下患者数据生成癫痫术前评估报告：\n\n{user_content}",
+    })
+
+    return messages, retrieval_result
+    return messages
+
+
+def _split_report_thinking_delta(delta, state, *, final=False):
+    from knowledge.streaming import split_thinking_delta
+    return split_thinking_delta(delta, state, final=final)
+
+
+def stream_ollama_report(patient, server, messages=None, pre_events=None):
+    from .llm import config_from_server, stream_chat, LLMError
+    if messages is None:
+        messages = _build_patient_report_messages(patient, server)
+    think_state = {"in_think": False}
+    has_output = False
+    if pre_events:
+        yield from pre_events
+    config = config_from_server(server)
+    for obj in stream_chat(
+        config, messages,
+        think=getattr(server, "enable_thinking", False),
+        timeout=600 if config.provider == "ollama" else 120,
+    ):
+        yield f"data: {json.dumps({'type': 'raw', 'data': obj}, ensure_ascii=False)}\n\n"
+        message = obj.get("message") or {}
+        thinking_text = obj.get("thinking") or obj.get("reasoning") or message.get("thinking") or message.get("reasoning") or ""
+        content = obj.get("response") or message.get("content") or message.get("response") or ""
+        output_text = ""
+        if content:
+            tagged_thinking, output_text = _split_report_thinking_delta(content, think_state)
+            thinking_text += tagged_thinking
+        if obj.get("done"):
+            remaining_thinking, remaining_output = _split_report_thinking_delta("", think_state, final=True)
+            thinking_text += remaining_thinking
+            output_text += remaining_output
+        if thinking_text:
+            yield f"data: {json.dumps({'type': 'thinking', 'text': thinking_text}, ensure_ascii=False)}\n\n"
+        if output_text:
+            has_output = has_output or bool(output_text.strip())
+            yield f"data: {json.dumps({'type': 'output', 'text': output_text}, ensure_ascii=False)}\n\n"
+        if obj.get("done"):
+            if not has_output:
+                raise LLMError("LLM 服务只返回了思考内容，没有返回正文，报告未完成。", code="empty_response")
+            yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
+            break
+
+
+def render_markdown_to_html(markdown_text):
+    from .report_markdown import render_report_markdown
+    return render_report_markdown(markdown_text)
+
+
+def parse_markdown_root(markdown_text):
+    html = render_markdown_to_html(markdown_text)
+    return lxml_html.fragment_fromstring(html, create_parent="div")
+
+
+def _append_docx_inline(paragraph, node, *, bold=False, italic=False):
+    if node.text:
+        run = paragraph.add_run(node.text)
+        run.bold = bold
+        run.italic = italic
+        run.font.size = Pt(11)
+
+    for child in node:
+        tag = (child.tag or "").lower() if hasattr(child, "tag") else ""
+        child_bold = bold or tag in {"strong", "b"}
+        child_italic = italic or tag in {"em", "i"}
+        if tag == "br":
+            paragraph.add_run().add_break()
+        elif tag == "code":
+            run = paragraph.add_run(child.text_content())
+            run.font.name = "Consolas"
+            run.bold = child_bold
+            run.italic = child_italic
+        else:
+            _append_docx_inline(paragraph, child, bold=child_bold, italic=child_italic)
+        if child.tail:
+            run = paragraph.add_run(child.tail)
+            run.bold = bold
+            run.italic = italic
+            run.font.size = Pt(11)
+
+
+def _html_to_plain_text(node):
+    return " ".join((node.text_content() or "").split())
+
+
+def _append_docx_list_item(paragraph, li_node):
+    if li_node.text and li_node.text.strip():
+        paragraph.add_run(li_node.text.strip())
+
+    first_block = True
+    for child in li_node:
+        tag = (child.tag or "").lower() if hasattr(child, "tag") else ""
+        if tag in {"p", "div"}:
+            if not first_block:
+                paragraph.add_run().add_break()
+            _append_docx_inline(paragraph, child)
+            first_block = False
+        elif tag == "br":
+            paragraph.add_run().add_break()
+        else:
+            if not first_block:
+                paragraph.add_run().add_break()
+            _append_docx_inline(paragraph, child)
+            first_block = False
+        if child.tail and child.tail.strip():
+            paragraph.add_run(child.tail.strip())
+
+
+
+def _html_to_reportlab_markup(node):
+    parts = []
+    if node.text:
+        parts.append(escape(node.text))
+    for child in node:
+        tag = (child.tag or "").lower() if hasattr(child, "tag") else ""
+        inner = _html_to_reportlab_markup(child)
+        if tag in {"strong", "b"}:
+            parts.append(f"<b>{inner}</b>")
+        elif tag in {"em", "i"}:
+            parts.append(f"<i>{inner}</i>")
+        elif tag == "br":
+            parts.append("<br/>")
+        elif tag == "code":
+            parts.append(f"<font face='Courier'>{inner}</font>")
+        else:
+            parts.append(inner)
+        if child.tail:
+            parts.append(escape(child.tail))
+    return "".join(parts)
+
+
+def _html_list_item_markup(li_node):
+    parts = []
+    if li_node.text and li_node.text.strip():
+        parts.append(escape(li_node.text.strip()))
+    first_block = True
+    for child in li_node:
+        tag = (child.tag or "").lower() if hasattr(child, "tag") else ""
+        child_markup = _html_to_reportlab_markup(child)
+        if tag in {"p", "div", "br"} and not first_block:
+            parts.append("<br/>")
+        elif not first_block:
+            parts.append("<br/>")
+        parts.append(child_markup)
+        first_block = False
+        if child.tail and child.tail.strip():
+            parts.append(escape(child.tail.strip()))
+    return "".join(parts)
+
+
+def build_docx_from_markdown(markdown_text, title="患者报告"):
+    root = parse_markdown_root(markdown_text)
+    document = Document()
+    document.add_heading(title or "患者报告", level=1)
+
+    for node in root:
+        tag = (node.tag or "").lower() if hasattr(node, "tag") else ""
+        if tag in {"h1", "h2", "h3", "h4"}:
+            level = min(int(tag[1]), 4)
+            p = document.add_heading(level=level)
+            _append_docx_inline(p, node)
+        elif tag == "p":
+            p = document.add_paragraph()
+            _append_docx_inline(p, node)
+        elif tag == "blockquote":
+            p = document.add_paragraph(style="Intense Quote")
+            for child in node:
+                _append_docx_inline(p, child)
+            if not list(node):
+                _append_docx_inline(p, node)
+        elif tag == "pre":
+            p = document.add_paragraph(style="No Spacing")
+            run = p.add_run(node.text_content())
+            run.font.name = "Consolas"
+        elif tag in {"ul", "ol"}:
+            style = "List Bullet" if tag == "ul" else "List Number"
+            for li in node.findall("./li"):
+                p = document.add_paragraph(style=style)
+                _append_docx_list_item(p, li)
+        elif tag == "table":
+            rows = node.findall(".//tr")
+            if not rows:
+                continue
+            col_count = max(len(row.xpath("./th|./td")) for row in rows)
+            table = document.add_table(rows=0, cols=col_count)
+            table.style = "Table Grid"
+            for row in rows:
+                cells = row.xpath("./th|./td")
+                row_cells = table.add_row().cells
+                for idx, cell in enumerate(cells):
+                    row_cells[idx].text = _html_to_plain_text(cell)
+                    if cell.tag.lower() == "th" and row_cells[idx].paragraphs:
+                        for run in row_cells[idx].paragraphs[0].runs:
+                            run.bold = True
+        elif tag:
+            p = document.add_paragraph()
+            _append_docx_inline(p, node)
+
+    bio = io.BytesIO()
+    document.save(bio)
+    bio.seek(0)
+    return bio
+
+
+def build_pdf_from_markdown(markdown_text, title="患者报告"):
+    from .report_pdf import build_report_pdf
+    return build_report_pdf(markdown_text, title=title)
+
 
 def can_edit_followup(user):
     profile = getattr(user, "profile", None)
@@ -114,7 +406,7 @@ def log_invalid_form(request, form, *, tag="PatientForm"):
 
 User = get_user_model()
 
-@login_required
+@role_required(UserRole.ADMIN, UserRole.STAFF, UserRole.GUEST)
 def patient_followup_detail(request, pk):
     patient = get_object_or_404(Patient, pk=pk)
     patient.ensure_default_followups()
@@ -131,14 +423,11 @@ def patient_followup_detail(request, pk):
 
     return render(request, "epilepsy/patient_followup_detail.html", context)
 
-@login_required
+@role_required(UserRole.ADMIN, UserRole.STAFF)
 def patient_followup_edit(request, pk):
     patient = get_object_or_404(Patient, pk=pk)
     patient.ensure_default_followups()
     followups = patient.followups.all().order_by("target_date")
-
-    if not can_edit_followup(request.user):
-        return HttpResponseForbidden("无权限修改随访记录")
 
     editable_forms = []
     readonly_followups = []
@@ -225,7 +514,7 @@ def followup_file_download(request, pk):
         filename=followup.record_file.name.split("/")[-1],
     )
 
-@login_required
+@role_required(UserRole.ADMIN, UserRole.STAFF, UserRole.GUEST)
 def dashboard(request):
     """
     仪表盘视图：只负责请求 + 渲染，业务逻辑放在 helper。
@@ -899,11 +1188,162 @@ def patient_delete(request, pk):
     return render(request, "epilepsy/patient_confirm_delete.html", {"patient": patient})
 
 
+@login_required
+def patient_generate_report_stream(request, pk):
+    patient = get_object_or_404(Patient, pk=pk)
+    profile = getattr(request.user, "profile", None)
+    if not profile or profile.role not in [UserRole.ADMIN, UserRole.STAFF, UserRole.GUEST]:
+        return HttpResponseForbidden("无权限生成报告")
+
+    server = OllamaServer.objects.filter(is_enabled=True).first()
+    if not server:
+        return StreamingHttpResponse(iter([
+            f"data: {json.dumps({'type': 'error', 'text': '当前没有启用的 LLM 服务。'})}\n\n"
+        ]), content_type="text/event-stream")
+
+    def event_stream():
+        try:
+            yield from stream_ollama_report(patient, server)
+        except Exception as exc:
+            from .llm import LLMError
+            debug_text = str(exc) if isinstance(exc, LLMError) else "报告生成失败，请检查服务配置后重试。"
+            yield f"data: {json.dumps({'type': 'error', 'text': debug_text})}\n\n"
+
+    response = StreamingHttpResponse(event_stream(), content_type="text/event-stream")
+    response["Cache-Control"] = "no-cache"
+    return response
+
+
+@login_required
+def patient_generate_report_stream_rag(request, pk):
+    """RAG 增强版报告生成（SSE 流式）"""
+    patient = get_object_or_404(Patient, pk=pk)
+    profile = getattr(request.user, "profile", None)
+    if not profile or profile.role not in [UserRole.ADMIN, UserRole.STAFF, UserRole.GUEST]:
+        return HttpResponseForbidden("无权限生成报告")
+
+    server = OllamaServer.objects.filter(is_enabled=True).first()
+    if not server:
+        return StreamingHttpResponse(iter([
+            f"data: {json.dumps({'type': 'error', 'text': '当前没有启用的 LLM 服务。'})}\n\n"
+        ]), content_type="text/event-stream")
+
+    def event_stream():
+        try:
+            # 构建 RAG messages + 检索
+            messages, retrieval_result = _build_rag_patient_report_messages(patient, server)
+
+            # 预先发送检索结果事件
+            pre_events = [
+                f"data: {json.dumps({'type': 'retrieval', 'cases_count': len(retrieval_result.get('cases', [])), 'literature_count': len(retrieval_result.get('literature', [])), 'total': retrieval_result.get('total_found', 0)}, ensure_ascii=False)}\n\n"
+            ]
+
+            yield from stream_ollama_report(patient, server, messages=messages, pre_events=pre_events)
+        except Exception as exc:
+            from .llm import LLMError
+            debug_text = str(exc) if isinstance(exc, LLMError) else "报告生成失败，请检查服务配置后重试。"
+            yield f"data: {json.dumps({'type': 'error', 'text': debug_text})}\n\n"
+
+    response = StreamingHttpResponse(event_stream(), content_type="text/event-stream")
+    response["Cache-Control"] = "no-cache"
+    return response
+
+
+@login_required
+def patient_generate_report_stream_agent(request, pk):
+    """Agent 多步推理版报告生成（SSE 流式）"""
+    patient = get_object_or_404(Patient, pk=pk)
+    profile = getattr(request.user, "profile", None)
+    if not profile or profile.role not in [UserRole.ADMIN, UserRole.STAFF, UserRole.GUEST]:
+        return HttpResponseForbidden("无权限生成报告")
+
+    server = OllamaServer.objects.filter(is_enabled=True).first()
+    if not server:
+        return StreamingHttpResponse(iter([
+            f"data: {json.dumps({'type': 'error', 'text': '当前没有启用的 LLM 服务。'})}\n\n"
+        ]), content_type="text/event-stream")
+
+    def event_stream():
+        try:
+            from knowledge.agent_pipeline import AgentPipeline
+            pipeline = AgentPipeline(patient, server)
+            yield from pipeline.execute()
+        except Exception as exc:
+            from .llm import LLMError
+            debug_text = str(exc) if isinstance(exc, LLMError) else "报告生成失败，请检查服务配置后重试。"
+            yield f"data: {json.dumps({'type': 'error', 'text': debug_text})}\n\n"
+
+    response = StreamingHttpResponse(event_stream(), content_type="text/event-stream")
+    response["Cache-Control"] = "no-cache"
+    return response
+
+
+@login_required
+@require_POST
+def report_render_markdown(request):
+    profile = getattr(request.user, "profile", None)
+    if not profile or profile.role not in [UserRole.ADMIN, UserRole.STAFF, UserRole.GUEST]:
+        return HttpResponseForbidden("无权限")
+    try:
+        payload = json.loads(request.body.decode("utf-8")) if request.body else {}
+    except Exception:
+        payload = {}
+    markdown_text = payload.get("markdown", "")
+    return JsonResponse({"html": render_markdown_to_html(markdown_text)})
+
+
+@login_required
+@require_POST
+def report_export(request, fmt):
+    profile = getattr(request.user, "profile", None)
+    if not profile or profile.role not in [UserRole.ADMIN, UserRole.STAFF, UserRole.GUEST]:
+        return HttpResponseForbidden("无权限")
+    try:
+        payload = json.loads(request.body.decode("utf-8")) if request.body else {}
+    except Exception:
+        payload = {}
+    markdown_text = payload.get("markdown", "") or ""
+    patient_name = (payload.get("patient_name", "患者报告") or "患者报告").strip()
+    safe_name = re.sub(r'[\\/:*?"<>|]+', '_', patient_name)
+
+    if fmt == "word":
+        bio = build_docx_from_markdown(markdown_text, title=patient_name)
+        response = FileResponse(
+            bio,
+            as_attachment=True,
+            filename=f"{safe_name}_报告.docx",
+            content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        return response
+    if fmt == "pdf":
+        bio = build_pdf_from_markdown(markdown_text, title=patient_name)
+        response = FileResponse(
+            bio,
+            as_attachment=True,
+            filename=f"{safe_name}_报告.pdf",
+            content_type="application/pdf",
+        )
+        return response
+
+    return HttpResponseForbidden("不支持的导出格式")
+
+
 class UserListView(RoleRequiredMixin, ListView):
     model = User
     template_name = "epilepsy/user_list.html"
     context_object_name = "users"
     allowed_roles = [UserRole.ADMIN]
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context["ollama_servers"] = OllamaServer.objects.all()
+        context["ollama_form"] = OllamaServerForm()
+        try:
+            from knowledge.models import KnowledgeSettings
+            context["knowledge_settings"] = KnowledgeSettings.load()
+        except Exception:
+            context["knowledge_settings"] = None
+        return context
 
 
 def user_create(request):
@@ -987,6 +1427,186 @@ def user_delete(request, pk):
         return redirect("epilepsy:user_list")
 
     return render(request, "epilepsy/user_confirm_delete.html", {"user_obj": user_obj})
+
+
+def ollama_server_create(request):
+    deny = require_admin(request)
+    if deny:
+        return deny
+    if request.method != "POST":
+        return HttpResponseForbidden("只允许 POST 请求")
+    form = OllamaServerForm(request.POST)
+    if form.is_valid():
+        form.save()
+        messages.success(request, "LLM 服务已添加。")
+    else:
+        messages.error(request, "添加 LLM 服务失败，请检查填写内容。")
+    return redirect("epilepsy:user_list")
+
+
+def ollama_server_edit(request, pk):
+    deny = require_admin(request)
+    if deny:
+        return deny
+    server = get_object_or_404(OllamaServer, pk=pk)
+    if request.method == "POST":
+        form = OllamaServerForm(request.POST, instance=server)
+        if form.is_valid():
+            form.save()
+            messages.success(request, "LLM 服务已更新。")
+        else:
+            messages.error(request, "更新失败，请检查填写内容。")
+            return render(request, "epilepsy/ollama_form.html", {"form": form, "server": server}, status=400)
+        return redirect("epilepsy:user_list")
+    return render(request, "epilepsy/ollama_form.html", {"form": OllamaServerForm(instance=server), "server": server})
+
+
+def ollama_server_delete(request, pk):
+    deny = require_admin(request)
+    if deny:
+        return deny
+    server = get_object_or_404(OllamaServer, pk=pk)
+    if request.method == "POST":
+        server.delete()
+        messages.success(request, "LLM 服务已删除。")
+    return redirect("epilepsy:user_list")
+
+
+def check_ollama_server_available(server, timeout=15):
+    from .llm import config_from_server, fetch_models
+    models_found = fetch_models(config_from_server(server), timeout=timeout)
+    return server.model in models_found, models_found
+
+
+@login_required
+@require_POST
+def ollama_model_list(request):
+    from dataclasses import replace
+    from copy import copy
+    from .llm import LLMConfig, LLMError, config_from_server, fetch_models
+    from .ollama_models import OllamaAddressForm, OllamaModelListError
+
+    profile = getattr(request.user, "profile", None)
+    if not profile or profile.role not in [UserRole.ADMIN, UserRole.STAFF]:
+        return JsonResponse({"status": "error", "error": "无权限获取模型列表。"}, status=403)
+    role = request.POST.get("config_role", "")
+    explicit = any(name in request.POST for name in ("ip", "port", "provider", "api_base_url", "api_key", "server_id"))
+    if explicit and profile.role != UserRole.ADMIN and role not in ("thinking", "extraction", "embedding"):
+        return JsonResponse({"status": "error", "error": "只有管理员可以查询指定的 LLM 服务。"}, status=403)
+    try:
+        if role:
+            if role not in ("thinking", "extraction", "embedding"):
+                raise ValueError("模型用途无效。")
+            from knowledge.models import KnowledgeSettings
+            from knowledge.provider_config import get_role_config
+            saved_settings = KnowledgeSettings.load()
+
+            def proposed_role(settings, selected_role, values):
+                saved_config = get_role_config(selected_role, settings=settings)
+                proposed = copy(settings)
+                for field in ("provider", "api_base_url"):
+                    if field in values:
+                        setattr(proposed, selected_role + "_" + field, values[field])
+                setattr(proposed, selected_role + "_api_key", "")
+                config = get_role_config(selected_role, settings=proposed)
+                key = values.get("api_key", "").strip()
+                saved_key = getattr(settings, selected_role + "_api_key", "") or ""
+                if values.get("clear_api_key") == "1":
+                    key = ""
+                elif not key and saved_key and (config.provider, config.base_url) == (saved_config.provider, saved_config.base_url):
+                    key = saved_key
+                else:
+                    key = key or config.api_key
+                return replace(config, api_key=key)
+
+            if role == "thinking" and not request.POST.get("provider") and "extraction_provider" in request.POST:
+                extraction_values = {name: request.POST.get("extraction_" + name, "") for name in ("provider", "api_base_url", "api_key")}
+                extraction_values["clear_api_key"] = request.POST.get("clear_extraction_api_key", "")
+                extraction = proposed_role(saved_settings, "extraction", extraction_values)
+                proposed = copy(saved_settings)
+                proposed.extraction_provider = extraction.provider
+                proposed.extraction_api_base_url = extraction.base_url
+                proposed.extraction_api_key = extraction.api_key
+                config = proposed_role(proposed, role, request.POST)
+            else:
+                config = proposed_role(saved_settings, role, request.POST)
+        elif explicit:
+            provider = request.POST.get("provider") or "ollama"
+            if provider == "ollama":
+                address = OllamaAddressForm({"ip": request.POST.get("ip", ""), "port": request.POST.get("port")})
+                if not address.is_valid():
+                    raise ValueError(str(next(iter(address.errors.values()))[0]))
+                base_url = address.base_url
+            else:
+                base_url = request.POST.get("api_base_url", "")
+            config = LLMConfig(provider, base_url, request.POST.get("api_key", "").strip(), "")
+            server_id = request.POST.get("server_id")
+            if server_id and request.POST.get("clear_api_key") != "1" and not config.api_key:
+                server = get_object_or_404(OllamaServer, pk=server_id)
+                saved = config_from_server(server)
+                if (config.provider, config.base_url) == (saved.provider, saved.base_url):
+                    config = replace(config, api_key=saved.api_key)
+        else:
+            config = config_from_server(OllamaServer.objects.filter(is_enabled=True).first())
+        models_found = fetch_models(config)
+    except ValueError as exc:
+        return JsonResponse({"status": "error", "error": str(exc)}, status=400)
+    except (LLMError, OllamaModelListError) as exc:
+        return JsonResponse({"status": "error", "error": str(exc)}, status=exc.status_code)
+    return JsonResponse({"status": "ok", "models": models_found, "server": config.base_url})
+
+
+def ollama_server_enable(request, pk):
+    deny = require_admin(request)
+    if deny:
+        return deny
+    if request.method != "POST":
+        return HttpResponseForbidden("只允许 POST 请求")
+    server = get_object_or_404(OllamaServer, pk=pk)
+
+    if server.is_enabled:
+        server.is_enabled = False
+        server.save(update_fields=["is_enabled", "updated_at"])
+        messages.success(request, f"已停用 LLM 服务：{server.display_name}")
+        return redirect("epilepsy:user_list")
+
+    try:
+        ok, models_found = check_ollama_server_available(server)
+        if not ok:
+            messages.error(request, f"启用失败：已连接 {server.base_url}，但未找到模型 {server.model}。")
+            return redirect("epilepsy:user_list")
+    except urllib.error.URLError as exc:
+        messages.error(request, f"启用失败：连接 {server.base_url} 失败：{exc}")
+        return redirect("epilepsy:user_list")
+    except Exception as exc:
+        messages.error(request, f"启用失败：测试 {server.display_name} 时出错：{exc}")
+        return redirect("epilepsy:user_list")
+
+    OllamaServer.objects.exclude(pk=server.pk).update(is_enabled=False)
+    server.is_enabled = True
+    server.save(update_fields=["is_enabled", "updated_at"])
+    messages.success(request, f"已启用 LLM 服务：{server.display_name}")
+    return redirect("epilepsy:user_list")
+
+
+def ollama_server_test(request, pk):
+    deny = require_admin(request)
+    if deny:
+        return deny
+    if request.method != "POST":
+        return HttpResponseForbidden("只允许 POST 请求")
+    server = get_object_or_404(OllamaServer, pk=pk)
+    try:
+        ok, models_found = check_ollama_server_available(server)
+        if ok:
+            messages.success(request, f"测试成功：已连接 {server.base_url}，并找到模型 {server.model}")
+        else:
+            messages.warning(request, f"连接成功，但目标模型 {server.model} 不在服务端模型列表中。")
+    except urllib.error.URLError as exc:
+        messages.error(request, f"连接失败：{exc}")
+    except Exception as exc:
+        messages.error(request, f"测试失败：{exc}")
+    return redirect("epilepsy:user_list")
 
 
 class PatientDatasetListView(RoleRequiredMixin, DetailView):
@@ -1078,6 +1698,7 @@ def simple_logout(request):
     return redirect("login")
 
 
+@role_required(UserRole.ADMIN, UserRole.STAFF)
 def patient_edit(request, pk):
     patient = get_object_or_404(Patient, pk=pk)
 
@@ -1108,6 +1729,7 @@ def patient_edit(request, pk):
 
 
 
+@role_required(UserRole.ADMIN, UserRole.STAFF, UserRole.GUEST)
 def patient_detail(request, pk):
     patient = get_object_or_404(Patient, pk=pk)
     form = PatientForm(instance=patient)
@@ -1205,7 +1827,7 @@ class AboutView(TemplateView):
 
         return context
 
-@login_required
+@role_required(UserRole.ADMIN, UserRole.STAFF, UserRole.GUEST)
 @require_POST
 def batch_download_info(request):
     ids_str = request.POST.get('patient_ids', '')
@@ -1230,7 +1852,7 @@ def batch_download_info(request):
 
     return response
 
-@login_required
+@role_required(UserRole.ADMIN, UserRole.STAFF)
 @require_POST
 def batch_delete_patients(request):
     ids_str = request.POST.get('patient_ids', '')
@@ -1253,7 +1875,7 @@ MODALITY_MODEL_MAP = {
     'sEEG': (SEEGFile, 'sEEG'),
 }
 
-@login_required
+@role_required(UserRole.ADMIN, UserRole.STAFF, UserRole.GUEST)
 @require_POST
 def batch_download_files(request):
     ids_str = request.POST.get('patient_ids', '')

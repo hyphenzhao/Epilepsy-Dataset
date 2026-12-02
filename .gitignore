@@ -2,3 +2,18 @@
 venv/
 .env/
 .venv/
+eeg_data/
+
+# Codegraph knowledge graph index
+.codegraph/
+
+# Visual Studio workspace artifacts
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Deployment runtime artifacts (added for Windows deployment)
+epilepsy_portal/logs/
+epilepsy_portal/large_files/

@@ -56,9 +56,13 @@ SOCIAL_AUTH_GLOBUS_SCOPE = [
 ]
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+# 部署时通过环境变量 DJANGO_DEBUG=0 关闭；默认保持 True 以兼容原有开发习惯。
+DEBUG = os.environ.get('DJANGO_DEBUG', 'true').lower() in ('1', 'true', 'yes')
 
-ALLOWED_HOSTS = ['*']
+ALLOWED_HOSTS = [
+    host.strip() for host in os.environ.get('DJANGO_ALLOWED_HOSTS', '*').split(',')
+    if host.strip()
+]
 
 # Application definition
 INSTALLED_APPS = [
@@ -73,6 +77,8 @@ INSTALLED_APPS = [
     'rest_framework',
     'social_django',
     "epilepsy",
+    "knowledge",
+    "eeg",
 ]
 
 MIDDLEWARE = [
@@ -140,6 +146,8 @@ LOGGING = {
     'loggers': {
         'django': {'handlers': ['stream'], 'level': 'INFO'},
         'epilepsy_portal': {'handlers': ['stream'], 'level': 'DEBUG'},
+        'knowledge.agent_pipeline': {'handlers': ['stream'], 'level': 'INFO', 'propagate': False},
+        'epilepsy.llm': {'handlers': ['stream'], 'level': 'WARNING', 'propagate': False},
     },
 }
 
@@ -176,4 +184,34 @@ except ImportError:
     expected_path = Path(__file__).resolve().parent / 'search.py'
     log.warning(f'You should create a file for your search settings at {expected_path}')
 
-LARGE_FILE_BASE_DIR = "/Volumes/Workspace/large_files"    
+# ---------------------------------------------------------------------------
+# 大文件（EEG/MRI/PET/SEEG 等）存储根目录
+# 原值 "/Volumes/Workspace/large_files" 是 macOS 路径，在非 macOS 部署下不可用。
+# 默认落到 BASE_DIR/large_files，可用环境变量 EPILEPSY_LARGE_FILE_DIR 覆盖。
+# ---------------------------------------------------------------------------
+LARGE_FILE_BASE_DIR = os.environ.get(
+    'EPILEPSY_LARGE_FILE_DIR',
+    str(BASE_DIR / 'large_files'),
+)
+
+# ---------------------------------------------------------------------------
+# 内网 / OpenAI 兼容 LLM（供 manage.py llm_check 与 epilepsy.llm.chat 使用）
+# 门户报告生成仍以「管理设置」里的 LLM 服务（OllamaServer.provider）为准。
+# ---------------------------------------------------------------------------
+LLM_ENABLED = os.environ.get('LLM_ENABLED', '1') == '1'
+LLM_API_URL = os.environ.get(
+    'LLM_API_URL',
+    'http://10.30.50.38:11021/v1/chat/completions',
+)
+LLM_MODEL = os.environ.get('LLM_MODEL', 'Qwen3.6-35b-a3b1')
+LLM_API_KEY = os.environ.get('LLM_API_KEY', '')
+LLM_TIMEOUT = int(os.environ.get('LLM_TIMEOUT', '120'))
+LLM_CONNECT_TIMEOUT = float(os.environ.get('LLM_CONNECT_TIMEOUT', '5'))
+
+# Private EEG files are served only through authenticated views.
+EEG_STORAGE_ROOT = Path(os.environ.get("EEG_STORAGE_ROOT", str(BASE_DIR.parent / "eeg_data")))
+EEG_SUBJECTS_DIR = Path(os.environ.get("EEG_SUBJECTS_DIR", str(EEG_STORAGE_ROOT / "subjects")))
+EEG_MAX_FILE_BYTES = int(os.environ.get("EEG_MAX_FILE_BYTES", str(1024 ** 3)))
+EEG_PATIENT_QUOTA_BYTES = int(os.environ.get("EEG_PATIENT_QUOTA_BYTES", str(5 * 1024 ** 3)))
+EEG_MAX_QUEUED_JOBS = 4
+EEG_JOB_TIMEOUT = int(os.environ.get("EEG_JOB_TIMEOUT", "900"))
