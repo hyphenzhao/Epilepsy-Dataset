@@ -39,32 +39,23 @@ class UserProfile(models.Model):
         return self.role == UserRole.GUEST
 
 class OllamaServer(models.Model):
-    name = models.CharField(max_length=100, verbose_name="名称", default="默认 Ollama")
-    ip = models.CharField(max_length=255, verbose_name="IP / 主机名")
-    port = models.PositiveIntegerField(default=11434, verbose_name="端口")
-    model = models.CharField(max_length=255, verbose_name="模型")
-    prompt = models.TextField(blank=True, default="", verbose_name="Prompt")
-    enabled = models.BooleanField(default=False, verbose_name="启用")
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
+    # 支持两种后端协议：
+    #   ollama  -> 原生接口 /api/chat、/api/tags
+    #   openai  -> OpenAI 兼容接口 /v1/chat/completions、/v1/models（vLLM / LM Studio / Ollama 的 /v1 均可）
+    API_TYPE_CHOICES = [
+        ("ollama", "Ollama 原生 (/api/chat)"),
+        ("openai", "OpenAI 兼容 (/v1/chat/completions)"),
+    ]
 
-    class Meta:
-        verbose_name = "Ollama 服务"
-        verbose_name_plural = "Ollama 服务"
-        ordering = ["-enabled", "name", "id"]
-
-    def __str__(self):
-        return f"{self.name} ({self.ip}:{self.port})"
-
-    @property
-    def base_url(self):
-        return f"http://{self.ip}:{self.port}"
-
-
-class OllamaServer(models.Model):
     name = models.CharField(max_length=100, blank=True, default="")
     ip = models.CharField(max_length=255, verbose_name="IP / Host")
     port = models.PositiveIntegerField(default=11434)
+    api_type = models.CharField(
+        max_length=10,
+        choices=API_TYPE_CHOICES,
+        default="ollama",
+        verbose_name="接口协议",
+    )
     model = models.CharField(max_length=255, verbose_name="模型")
     prompt = models.TextField(blank=True, default="", verbose_name="提示词")
     enable_thinking = models.BooleanField(default=True, verbose_name="启用推理输出")
@@ -87,6 +78,22 @@ class OllamaServer(models.Model):
     @property
     def base_url(self):
         return f"http://{self.ip}:{self.port}"
+
+    @property
+    def is_openai(self):
+        return self.api_type == "openai"
+
+    @property
+    def chat_url(self):
+        if self.is_openai:
+            return f"{self.base_url}/v1/chat/completions"
+        return f"{self.base_url}/api/chat"
+
+    @property
+    def models_url(self):
+        if self.is_openai:
+            return f"{self.base_url}/v1/models"
+        return f"{self.base_url}/api/tags"
 
 class Patient(models.Model):
     GENDER_CHOICES = [("M", "男"), ("F", "女"), ("O", "其他"),]

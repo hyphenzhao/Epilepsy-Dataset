@@ -1,0 +1,22 @@
+{% extends "epilepsy/base_epilepsy.html" %}
+
+{% block title %}删除患者确认{% endblock %}
+
+{% block epilepsy_content %}
+<div class="container py-4">
+  <div class="card shadow-sm">
+    <div class="card-body">
+      <h4 class="mb-3">确认删除患者</h4>
+      <p class="mb-4">
+        确定要删除患者 <strong>{{ patient.name }}</strong> 吗？该操作不可撤销，
+        其关联的脑电、影像、随访记录也会一并删除。
+      </p>
+      <form method="post" action="{% url 'epilepsy:patient_delete' patient.id %}">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-danger">确认删除</button>
+        <a href="{% url 'epilepsy:patient_list' %}" class="btn btn-outline-secondary">取消</a>
+      </form>
+    </div>
+  </div>
+</div>
+{% endblock epilepsy_content %}

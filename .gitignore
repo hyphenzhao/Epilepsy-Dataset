@@ -9,3 +9,7 @@ venv/
 *.user
 *.userosscache
 *.sln.docstates
+
+# Deployment runtime artifacts (added for Windows deployment)
+epilepsy_portal/logs/
+epilepsy_portal/large_files/

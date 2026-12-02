@@ -1,0 +1,19 @@
+{% extends "epilepsy/base_epilepsy.html" %}
+
+{% block title %}删除用户确认{% endblock %}
+
+{% block epilepsy_content %}
+<div class="container py-4">
+  <div class="card shadow-sm">
+    <div class="card-body">
+      <h4 class="mb-3">确认删除用户</h4>
+      <p class="mb-4">确定要删除用户 <strong>{{ user_obj.username }}</strong> 吗？该操作不可撤销。</p>
+      <form method="post" action="{% url 'epilepsy:user_delete' user_obj.id %}">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-danger">确认删除</button>
+        <a href="{% url 'epilepsy:user_list' %}" class="btn btn-outline-secondary">取消</a>
+      </form>
+    </div>
+  </div>
+</div>
+{% endblock epilepsy_content %}

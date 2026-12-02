@@ -107,7 +107,103 @@ def _split_report_thinking_delta(delta, state):
     return "".join(thinking_parts), "".join(answer_parts)
 
 
+def _stream_openai_report(patient, server):
+    """OpenAI 兼容流式接口（vLLM / LM Studio 等）实现。
+
+    与 Ollama 的差异：
+      * 端点 /v1/chat/completions，SSE 每行是 "data: {...}"
+      * 结束标记是 "data: [DONE]"
+      * 正文在 choices[0].delta.content，思考内容在 delta.reasoning_content
+    """
+    messages = _build_patient_report_messages(patient, server)
+    payload = {
+        "model": server.model,
+        "messages": messages,
+        "stream": True,
+        "temperature": 0.3,
+    }
+    think_state = {"in_think": False}
+    req = urllib.request.Request(
+        server.chat_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=600) as response:
+            for raw_line in response:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[len("data:"):].strip()
+                if data == "[DONE]":
+                    yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
+                    return
+                try:
+                    obj = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+
+                yield f"data: {json.dumps({'type': 'raw', 'data': obj}, ensure_ascii=False)}\n\n"
+
+                choice = (obj.get("choices") or [{}])[0]
+                delta = choice.get("delta") or {}
+                thinking_text = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                content_text = delta.get("content") or ""
+
+                output_text = ""
+                if content_text:
+                    tagged_thinking, answer = _split_report_thinking_delta(content_text, think_state)
+                    if tagged_thinking:
+                        thinking_text = (thinking_text or "") + tagged_thinking
+                    if answer:
+                        output_text = answer
+                    elif not thinking_text:
+                        output_text = content_text
+
+                if thinking_text:
+                    yield f"data: {json.dumps({'type': 'thinking', 'text': thinking_text}, ensure_ascii=False)}\n\n"
+                if output_text:
+                    yield f"data: {json.dumps({'type': 'output', 'text': output_text}, ensure_ascii=False)}\n\n"
+
+                if choice.get("finish_reason"):
+                    yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
+                    return
+    except urllib.error.HTTPError as exc:
+        error_body = ""
+        try:
+            error_body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            error_body = ""
+        debug_payload = {
+            "stage": "openai_chat",
+            "url": server.chat_url,
+            "status": getattr(exc, "code", None),
+            "reason": getattr(exc, "reason", ""),
+            "model": server.model,
+            "response_body": error_body,
+            "request_payload": payload,
+        }
+        raise RuntimeError(f"OpenAI HTTPError: {json.dumps(debug_payload, ensure_ascii=False)}")
+    except urllib.error.URLError as exc:
+        debug_payload = {
+            "stage": "openai_chat",
+            "url": server.chat_url,
+            "reason": str(exc.reason) if hasattr(exc, "reason") else str(exc),
+            "model": server.model,
+            "request_payload": payload,
+        }
+        raise RuntimeError(f"OpenAI URLError: {json.dumps(debug_payload, ensure_ascii=False)}")
+
+
 def stream_ollama_report(patient, server):
+    if getattr(server, "is_openai", False):
+        yield from _stream_openai_report(patient, server)
+        return
+
     messages = _build_patient_report_messages(patient, server)
     payload = {
         "model": server.model,
@@ -1511,9 +1607,12 @@ def ollama_server_delete(request, pk):
 
 
 def check_ollama_server_available(server, timeout=5):
-    with urllib.request.urlopen(f"{server.base_url}/api/tags", timeout=timeout) as response:
+    with urllib.request.urlopen(server.models_url, timeout=timeout) as response:
         payload = json.loads(response.read().decode("utf-8"))
-    models_found = [m.get("name") for m in payload.get("models", [])]
+    if getattr(server, "is_openai", False):
+        models_found = [m.get("id") for m in payload.get("data", [])]
+    else:
+        models_found = [m.get("name") for m in payload.get("models", [])]
     return server.model in models_found, models_found
 
 

@@ -56,7 +56,8 @@ SOCIAL_AUTH_GLOBUS_SCOPE = [
 ]
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+# 部署时通过环境变量 DJANGO_DEBUG=0 关闭；默认保持 True 以兼容原有开发习惯。
+DEBUG = os.environ.get('DJANGO_DEBUG', '1') == '1'
 
 ALLOWED_HOSTS = ['*']
 
@@ -176,4 +177,26 @@ except ImportError:
     expected_path = Path(__file__).resolve().parent / 'search.py'
     log.warning(f'You should create a file for your search settings at {expected_path}')
 
-LARGE_FILE_BASE_DIR = "/Volumes/Workspace/large_files"    
+# ---------------------------------------------------------------------------
+# 大文件（EEG/MRI/PET/SEEG 等）存储根目录
+# 原值 "/Volumes/Workspace/large_files" 是 macOS 路径，Windows 部署下不可用。
+# 默认落到 BASE_DIR/large_files，可用环境变量 EPILEPSY_LARGE_FILE_DIR 覆盖。
+# ---------------------------------------------------------------------------
+LARGE_FILE_BASE_DIR = os.environ.get(
+    'EPILEPSY_LARGE_FILE_DIR',
+    str(BASE_DIR / 'large_files'),
+)
+
+# ---------------------------------------------------------------------------
+# 内网 LLM（OpenAI 兼容 /v1/chat/completions 接口）
+# 可通过环境变量覆盖，便于更换地址/模型而无需改代码。
+# ---------------------------------------------------------------------------
+LLM_ENABLED = os.environ.get('LLM_ENABLED', '1') == '1'
+LLM_API_URL = os.environ.get(
+    'LLM_API_URL',
+    'http://10.30.50.38:11021/v1/chat/completions',
+)
+LLM_MODEL = os.environ.get('LLM_MODEL', 'Qwen3.6-35b-a3b1')
+LLM_API_KEY = os.environ.get('LLM_API_KEY', '')
+LLM_TIMEOUT = int(os.environ.get('LLM_TIMEOUT', '120'))
+LLM_CONNECT_TIMEOUT = float(os.environ.get('LLM_CONNECT_TIMEOUT', '5'))

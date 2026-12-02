@@ -932,20 +932,22 @@ class UserWithRoleForm(forms.ModelForm):
 class OllamaServerForm(forms.ModelForm):
     class Meta:
         model = OllamaServer
-        fields = ["name", "ip", "port", "model", "prompt", "enable_thinking"]
+        fields = ["name", "ip", "port", "api_type", "model", "prompt", "enable_thinking"]
         labels = {
             "name": "名称",
             "ip": "IP / Host",
             "port": "端口",
+            "api_type": "接口协议",
             "model": "模型",
             "prompt": "提示词",
             "enable_thinking": "启用推理输出",
         }
         widgets = {
-            "name": forms.TextInput(attrs={"class": "form-control", "placeholder": "例如：本地 Ollama"}),
-            "ip": forms.TextInput(attrs={"class": "form-control", "placeholder": "127.0.0.1"}),
+            "name": forms.TextInput(attrs={"class": "form-control", "placeholder": "例如：内网 vLLM"}),
+            "ip": forms.TextInput(attrs={"class": "form-control", "placeholder": "10.30.50.38"}),
             "port": forms.NumberInput(attrs={"class": "form-control", "placeholder": 11434}),
-            "model": forms.TextInput(attrs={"class": "form-control", "placeholder": "llama3.1:8b"}),
+            "api_type": forms.Select(attrs={"class": "form-select"}),
+            "model": forms.TextInput(attrs={"class": "form-control", "placeholder": "Qwen3.6-35b-a3b1"}),
             "prompt": forms.Textarea(attrs={"class": "form-control", "rows": 4, "placeholder": "用于生成患者报告的系统提示词"}),
             "enable_thinking": forms.CheckboxInput(attrs={"class": "form-check-input"}),
         }
